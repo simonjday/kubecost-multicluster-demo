@@ -32,8 +32,6 @@ any existing kind environments.
 └──────────────────────────────────────┘     └──────────────────────────────────────┘
 ```
 
-![Kubecost Overview — both clusters active](docs/screenshots/overview.png)
-
 ## Kubecost v3 federation model
 
 Kubecost 3.x uses S3-compatible object storage (MinIO for local demo) instead
@@ -239,8 +237,8 @@ helm repo update gitea-charts
 helm install gitea gitea-charts/gitea \
   -n gitea --create-namespace \
   --kube-context kind-kubecost-primary \
-  --set gitea.admin.username=<GITEA_ADMIN_USER> \
-  --set gitea.admin.password=<GITEA_PASSWORD> \
+  --set gitea.admin.username=gitea-admin \
+  --set gitea.admin.password=changeme123 \
   --set gitea.admin.email=admin@example.com
 
 kubectl rollout status deployment/gitea -n gitea --context kind-kubecost-primary
@@ -278,7 +276,7 @@ CLUSTER1_IP=$(docker inspect kubecost-primary-control-plane \
 echo "Cluster1 IP: ${CLUSTER1_IP}"
 ```
 
-> `cluster2/argocd/application.yaml` is pre-set to `<CLUSTER1_DOCKER_IP>:30300`.
+> `cluster2/argocd/application.yaml` is pre-set to `172.18.0.4:30300`.
 > If your IP differs, update that file before pushing to Gitea in Step 12.
 
 ---
@@ -293,8 +291,8 @@ helm repo update minio
 
 helm install minio minio/minio \
   -n minio --create-namespace \
-  --set rootUser=<MINIO_USER> \
-  --set rootPassword=<MINIO_PASSWORD> \
+  --set rootUser=minioadmin \
+  --set rootPassword=minioadmin \
   --set mode=standalone \
   --set replicas=1 \
   --set persistence.size=10Gi \
@@ -321,7 +319,7 @@ MINIO_POD=$(kubectl get pod -n minio -l app=minio \
 kubectl port-forward -n minio pod/${MINIO_POD} 9000:9000 --context kind-kubecost-primary &
 
 # Create bucket
-mc alias set kubecost-minio http://localhost:9000 <MINIO_USER> <MINIO_PASSWORD>
+mc alias set kubecost-minio http://localhost:9000 minioadmin minioadmin
 mc mb kubecost-minio/kubecost-federated
 mc ls kubecost-minio
 ```
@@ -341,7 +339,7 @@ kubectl apply -f shared/federated-store-cluster1.yaml --context kind-kubecost-pr
 kubectl apply -f shared/federated-store-cluster2.yaml --context kind-kubecost-secondary
 ```
 
-> If your cluster1 IP differs from `<CLUSTER1_DOCKER_IP>`, update `shared/federated-store-cluster2.yaml`
+> If your cluster1 IP differs from `172.18.0.4`, update `shared/federated-store-cluster2.yaml`
 > before applying.
 
 ---
@@ -417,12 +415,12 @@ kubectl port-forward -n gitea pod/${GITEA_POD} 3002:3000 --context kind-kubecost
 # Create repo
 curl -s -X POST http://localhost:3002/api/v1/user/repos \
   -H "Content-Type: application/json" \
-  -u <GITEA_ADMIN_USER>:<GITEA_PASSWORD> \
+  -u gitea-admin:changeme123 \
   -d '{"name":"kubecost-multicluster-demo","private":false}'
 
 # Push
 git init
-git remote add origin http://<GITEA_ADMIN_USER>:<GITEA_PASSWORD>@localhost:3002/<GITEA_ADMIN_USER>/kubecost-multicluster-demo.git
+git remote add origin http://gitea-admin:changeme123@localhost:3002/gitea-admin/kubecost-multicluster-demo.git
 git add .
 git commit -m "feat: kubecost multi-cluster cost attribution demo"
 git push -u origin main
@@ -540,8 +538,6 @@ EOF
 
 Expected: blocked by both `require-team-label` and `require-cost-centre-label`.
 
-![Kyverno admission denial — both policies firing](docs/screenshots/kyverno-block.png)
-
 Repeat with `--context kind-kubecost-secondary` to show identical enforcement.
 
 ### Part 2 — Kubecost UI multi-cluster view
@@ -553,17 +549,8 @@ Repeat with `--context kind-kubecost-secondary` to show identical enforcement.
    - `alpha` — combined cost from both clusters
    - `beta` — cluster1 only
    - `gamma` and `delta` — cluster2 only
-
-   ![Allocations by team — all four teams visible](docs/screenshots/allocations-by-team.png)
-
 5. **Cross-cluster drill-down (money shot):** From the team view, click into `alpha` → change aggregate to **Cluster** — shows `kubecost-primary` and `kubecost-secondary` as separate rows for the same team. This is the key Enterprise multi-cluster story.
-
-   ![Alpha team split across clusters — the money shot](docs/screenshots/alpha-by-cluster.png)
-
 6. **Allocations → Aggregate by → Label → `cost-centre`** — chargeback view (`engineering`, `platform`, `data`)
-
-   ![Allocations by cost-centre — chargeback view](docs/screenshots/allocations-by-cost-centre.png)
-
 7. **Unallocated workloads** bucket — platform components (ArgoCD, Kyverno, Kubecost) without team labels. Use this to reinforce why Kyverno label enforcement matters.
 
 ### Part 3 — Kubecost API
@@ -637,6 +624,45 @@ Expected:
 curl -s "http://localhost:9003/model/allocation?window=1d&aggregate=label:team&accumulate=false" \
   | jq '[.data[] | select(. != null) | to_entries | map(select(.key | startswith("_") | not)) | map({team: .key, total: .value.totalCost})] | flatten'
 ```
+
+---
+
+## Docker Desktop — preventing auto-start of kind clusters
+
+On macOS, Docker Desktop automatically restarts all containers that were
+running when it last shut down. This means the kind cluster VMs will start
+automatically on login even when you don't want them to.
+
+### Fix — disable auto-restart on the kind containers (recommended)
+
+Run this once after creating the clusters:
+
+```bash
+for container in \
+  kubecost-primary-control-plane \
+  kubecost-primary-worker \
+  kubecost-primary-worker2 \
+  kubecost-secondary-control-plane \
+  kubecost-secondary-worker \
+  kubecost-secondary-worker2; do
+  docker update --restart=no $container
+done
+```
+
+After this the clusters will only start when you explicitly run:
+
+```bash
+./kubecost-multicluster-power.sh start
+```
+
+### Alternative — always run the stop script before shutdown
+
+```bash
+./kubecost-multicluster-power.sh stop
+```
+
+This scales down all workloads and stops the Docker containers cleanly
+before Docker Desktop shuts down, so there is nothing to restart on next login.
 
 ---
 
